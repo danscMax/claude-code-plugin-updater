@@ -1,0 +1,9 @@
+# Runtime artifacts produced by update-plugins.ps1
+logs/
+update-plugins.last.json
+*.last.json
+
+# OS / editor cruft
+desktop.ini
+Thumbs.db
+.DS_Store
