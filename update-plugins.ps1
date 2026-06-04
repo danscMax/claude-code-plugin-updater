@@ -270,20 +270,23 @@ if (-not $DryRun -and $failed.Count -gt 0) {
     $failed = $script:FailedTargets
 }
 
-while (-not $DryRun -and $failed.Count -gt 0 -and -not $Unattended) {
+$menu = $true
+while ($menu -and -not $DryRun -and $failed.Count -gt 0 -and -not $Unattended) {
     Write-Section ("{0} plugin(s) still failing" -f $failed.Count) 'Choose an action' 'Red'
     foreach ($f in $failed) { Write-Host ("      - {0}  [{1}]" -f $f.Name, $f.Scope) -ForegroundColor DarkYellow }
     Write-Host ''
     Write-Host '      [R] ' -ForegroundColor Cyan -NoNewline; Write-Host 'Retry the failed plugins'
-    Write-Host '      [S] ' -ForegroundColor Cyan -NoNewline; Write-Host 'Skip -- keep current versions, continue'
+    Write-Host '      [S] ' -ForegroundColor Cyan -NoNewline; Write-Host 'Skip -- keep current versions, continue to summary'
     Write-Host '      [L] ' -ForegroundColor Cyan -NoNewline; Write-Host 'Open the log file'
-    Write-Host '      [Q] ' -ForegroundColor Cyan -NoNewline; Write-Host 'Quit (exit with error)'
+    Write-Host '      [Q] ' -ForegroundColor Cyan -NoNewline; Write-Host 'Quit now (exit code 1)'
     $choice = (Read-Host '      Your choice [R/S/L/Q]').Trim().ToUpper()
+    # NOTE: `break` inside a switch exits only the switch, not this while loop
+    # (verified), so Skip uses a flag and Quit exits the script directly.
     switch ($choice) {
         'R' { Update-TargetSet -Targets $failed.ToArray(); $failed = $script:FailedTargets }
-        'S' { Write-Log 'user skipped remaining failures' 'WARN' -NoConsole; break }
+        'S' { Write-Log 'user skipped remaining failures' 'WARN' -NoConsole; $menu = $false }
         'L' { Start-Process notepad.exe -ArgumentList "`"$LogFile`"" }
-        'Q' { Write-Log 'user aborted' 'FAIL' -NoConsole; break }
+        'Q' { Write-Log 'user aborted' 'FAIL' -NoConsole; exit 1 }
         default { Write-Host '      ? unknown choice' -ForegroundColor Yellow }
     }
 }
