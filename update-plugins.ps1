@@ -1,4 +1,4 @@
-# ============================================================================
+﻿# ============================================================================
 #  Claude Code -- Plugin Updater
 # ============================================================================
 #  Refreshes all plugin marketplaces (git pull, with a live spinner) and
@@ -39,68 +39,32 @@ $script:DryRun = [bool]$DryRun
 $root      = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Definition }
 $startTime = Get-Date
 
-$H  = ([char]0x2500).ToString()
-$TL = ([char]0x250C).ToString(); $TR = ([char]0x2510).ToString()
-$BL = ([char]0x2514).ToString(); $BR = ([char]0x2518).ToString()
-$V  = ([char]0x2502).ToString(); $TM = ([char]0x251C).ToString()
-$BK = ([char]0x2588).ToString(); $SH = ([char]0x2591).ToString()
+# Shared console UI + helpers (box glyphs $SK_*, Write-Banner/Status, Show-Notification
+# with the success-icon fix, Initialize-Logging/Write-Log). Vendored copy; if absent the
+# script still parses but the helpers below are required at run time.
+$kit = Join-Path $PSScriptRoot 'ScriptKit.ps1'
+if (Test-Path $kit) { . $kit }
 
-$logDir = Join-Path $root 'logs'
-if (-not (Test-Path -LiteralPath $logDir)) { New-Item -ItemType Directory -Path $logDir | Out-Null }
-$LogFile = Join-Path $logDir ("update-plugins_{0}.log" -f (Get-Date -Format 'yyyyMMdd_HHmmss'))
-Get-ChildItem -LiteralPath $logDir -Filter 'update-plugins_*.log' -ErrorAction SilentlyContinue |
-    Sort-Object LastWriteTime -Descending | Select-Object -Skip 15 |
-    ForEach-Object { Remove-Item -LiteralPath $_.FullName -ErrorAction SilentlyContinue }
+# Timestamped log under <root>\logs, newest 15 kept. Sets $script:SK_LogFile (used by
+# Write-Status/Write-Log from the kit); keep a local $LogFile alias for the direct
+# Add-Content / notepad / .last.json sites below.
+$LogFile = Initialize-Logging -Root $root -Prefix 'update-plugins' -Keep 15
 
-function Write-Log {
-    param([string]$Msg, [string]$Level = 'INFO', [switch]$NoConsole, [string]$Color = 'Gray')
-    Add-Content -LiteralPath $LogFile -Value ("[{0}] [{1}] {2}" -f (Get-Date -Format 'HH:mm:ss'), $Level, $Msg) -Encoding UTF8
-    if (-not $NoConsole) { Write-Host $Msg -ForegroundColor $Color }
-}
-function Write-Banner {
-    param([string]$Line1, [string]$Line2 = '', [string]$Color = 'Cyan')
-    $bar = $H * 60
-    Write-Host ''; Write-Host "  $TL$bar$TR" -ForegroundColor $Color
-    Write-Host "  $V  $Line1" -ForegroundColor $Color
-    if ($Line2) { Write-Host "  $V  $Line2" -ForegroundColor DarkGray }
-    Write-Host "  $BL$bar$BR" -ForegroundColor $Color
-}
 function Write-Section {
     param([string]$Text, [string]$Note = '', [string]$Color = 'Yellow')
-    $bar = $H * 60
-    Write-Host ''; Write-Host "  $TL$bar$TR" -ForegroundColor $Color
-    Write-Host "  $V  $Text" -ForegroundColor $Color
-    if ($Note) { Write-Host "  $V  $Note" -ForegroundColor DarkGray }
-    Write-Host "  $BL$bar$BR" -ForegroundColor $Color
-}
-function Write-Status {
-    param([string]$Text, [string]$Tag = 'OK')
-    $map = @{ OK='Green'; FAIL='Red'; WARN='Yellow'; SKIP='DarkGray'; INFO='Cyan'; DRY='Magenta' }
-    $c = $map[$Tag]; if (-not $c) { $c = 'Gray' }
-    Write-Host ("    [{0}] " -f $Tag) -ForegroundColor $c -NoNewline
-    Write-Host $Text -ForegroundColor White
-    Write-Log -Msg ("[{0}] {1}" -f $Tag, $Text) -Level $Tag -NoConsole
+    $bar = $SK_H * 60
+    Write-Host ''; Write-Host "  $SK_TL$bar$SK_TR" -ForegroundColor $Color
+    Write-Host "  $SK_V  $Text" -ForegroundColor $Color
+    if ($Note) { Write-Host "  $SK_V  $Note" -ForegroundColor DarkGray }
+    Write-Host "  $SK_BL$bar$SK_BR" -ForegroundColor $Color
 }
 function Write-ProgressLine {
     param([int]$I, [int]$N, [string]$Label)
     $w = 24; $fill = [math]::Round($I / [math]::Max(1, $N) * $w)
-    $bar = ($BK * $fill) + ($SH * ($w - $fill))
+    $bar = ($SK_BLOCK_F * $fill) + ($SK_BLOCK_E * ($w - $fill))
     Write-Progress -Activity 'Updating' -Status ("$I/$N  $Label") -PercentComplete ([int](($I / [math]::Max(1,$N)) * 100))
     Write-Host ("    [{0}] {1,3}/{2}  " -f $bar, $I, $N) -ForegroundColor Cyan -NoNewline
     Write-Host $Label -ForegroundColor White -NoNewline
-}
-function Show-Notification {
-    param([string]$Title, [string]$Body, [switch]$IsError)
-    try {
-        Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
-        Add-Type -AssemblyName System.Drawing       -ErrorAction Stop
-        $tray = New-Object System.Windows.Forms.NotifyIcon
-        $tray.Icon = if ($IsError) { [System.Drawing.SystemIcons]::Error } else { [System.Drawing.SystemIcons]::Information }
-        $tray.BalloonTipIcon  = if ($IsError) { 'Error' } else { 'Info' }
-        $tray.BalloonTipTitle = $Title; $tray.BalloonTipText = $Body
-        $tray.Visible = $true; $tray.ShowBalloonTip(7000)
-        Start-Sleep -Milliseconds 400; $tray.Dispose()
-    } catch { }
 }
 function Resolve-Claude {
     $cmd = Get-Command claude -ErrorAction SilentlyContinue
@@ -370,25 +334,25 @@ $failCount = $failed.Count
 $updated = $targets.Count - $failCount
 $allOk = (($failCount -eq 0) -and $mpOk)
 $sumColor = if ($DryRun) { 'Magenta' } elseif ($allOk) { 'Green' } else { 'Red' }
-$bar = $H * 60
+$bar = $SK_H * 60
 Write-Host ''
-Write-Host "  $TL$bar$TR" -ForegroundColor $sumColor
-Write-Host ("  $V  {0}  --  {1}" -f $(if($DryRun){'DRY RUN COMPLETE -- no changes made'}elseif($allOk){'DONE'}else{'DONE (with issues)'}), $durStr) -ForegroundColor $sumColor
-Write-Host "  $TM$bar" -ForegroundColor $sumColor
+Write-Host "  $SK_TL$bar$SK_TR" -ForegroundColor $sumColor
+Write-Host ("  $SK_V  {0}  --  {1}" -f $(if($DryRun){'DRY RUN COMPLETE -- no changes made'}elseif($allOk){'DONE'}else{'DONE (with issues)'}), $durStr) -ForegroundColor $sumColor
+Write-Host "  $SK_TM$bar" -ForegroundColor $sumColor
 if ($DryRun) {
-    Write-Host "  $V  Would refresh $($markets.Count) marketplaces and update $($targets.Count) plugins." -ForegroundColor White
+    Write-Host "  $SK_V  Would refresh $($markets.Count) marketplaces and update $($targets.Count) plugins." -ForegroundColor White
 } else {
-    Write-Host "  $V  Marketplaces refreshed: $($markets.Count - $mpFail) / $($markets.Count)" -ForegroundColor White
-    Write-Host "  $V  Plugins processed (OK): $updated / $($targets.Count)" -ForegroundColor White
+    Write-Host "  $SK_V  Marketplaces refreshed: $($markets.Count - $mpFail) / $($markets.Count)" -ForegroundColor White
+    Write-Host "  $SK_V  Plugins processed (OK): $updated / $($targets.Count)" -ForegroundColor White
     if ($failCount -gt 0) {
-        Write-Host "  $V  Failed plugins: $(($failed | ForEach-Object { $_.Name }) -join ', ')" -ForegroundColor DarkYellow
+        Write-Host "  $SK_V  Failed plugins: $(($failed | ForEach-Object { $_.Name }) -join ', ')" -ForegroundColor DarkYellow
     }
 }
-Write-Host "  $TM$bar" -ForegroundColor $sumColor
-if ($DryRun) { Write-Host "  $V  Run WITHOUT -DryRun to actually update." -ForegroundColor Magenta }
-else { Write-Host "  $V  Restart Claude Code (or /reload-plugins) to APPLY updates." -ForegroundColor Yellow }
-Write-Host "  $V  Log: $LogFile" -ForegroundColor DarkGray
-Write-Host "  $BL$bar$BR" -ForegroundColor $sumColor
+Write-Host "  $SK_TM$bar" -ForegroundColor $sumColor
+if ($DryRun) { Write-Host "  $SK_V  Run WITHOUT -DryRun to actually update." -ForegroundColor Magenta }
+else { Write-Host "  $SK_V  Restart Claude Code (or /reload-plugins) to APPLY updates." -ForegroundColor Yellow }
+Write-Host "  $SK_V  Log: $LogFile" -ForegroundColor DarkGray
+Write-Host "  $SK_BL$bar$SK_BR" -ForegroundColor $sumColor
 
 # -- CHANGES: what ACTUALLY changed (real runs only) -------------------------
 #  "Plugins processed" above counts every plugin we ran `update` on. This block
@@ -400,32 +364,32 @@ if (-not $DryRun -and $script:Changes.Count -gt 0) {
     $pinned  = @($script:Changes | Where-Object { $_.Kind -eq 'pin' })
     $nochg   = @($script:Changes | Where-Object { $_.Kind -eq 'nochange' })
     Write-Host ''
-    Write-Host "  $TL$bar$TR" -ForegroundColor Cyan
-    Write-Host "  $V  Что изменилось" -ForegroundColor Cyan
-    Write-Host "  $TM$bar" -ForegroundColor Cyan
-    Write-Host ("  $V  Реально обновлено: {0}  |  привязано без изменений: {1}  |  уже последние: {2}" -f $realUpd.Count, $pinned.Count, $nochg.Count) -ForegroundColor White
+    Write-Host "  $SK_TL$bar$SK_TR" -ForegroundColor Cyan
+    Write-Host "  $SK_V  Что изменилось" -ForegroundColor Cyan
+    Write-Host "  $SK_TM$bar" -ForegroundColor Cyan
+    Write-Host ("  $SK_V  Реально обновлено: {0}  |  привязано без изменений: {1}  |  уже последние: {2}" -f $realUpd.Count, $pinned.Count, $nochg.Count) -ForegroundColor White
     if ($realUpd.Count -eq 0) {
-        Write-Host "  $V  Новых версий плагинов нет." -ForegroundColor DarkGray
+        Write-Host "  $SK_V  Новых версий плагинов нет." -ForegroundColor DarkGray
     } else {
-        if ($script:GhExe) { Write-Host "  $V  (changelog с GitHub...)" -ForegroundColor DarkGray }
+        if ($script:GhExe) { Write-Host "  $SK_V  (changelog с GitHub...)" -ForegroundColor DarkGray }
         foreach ($c in $realUpd) {
             $f8 = if ($c.From) { $c.From.Substring(0, [Math]::Min(8, $c.From.Length)) } else { '?' }
             $t8 = if ($c.To)   { $c.To.Substring(0, [Math]::Min(8, $c.To.Length)) } else { '?' }
-            Write-Host ("  $V  - {0}  {1} > {2}" -f $c.Name, $f8, $t8) -ForegroundColor White
+            Write-Host ("  $SK_V  - {0}  {1} > {2}" -f $c.Name, $f8, $t8) -ForegroundColor White
             $cl = Get-PluginChangelog -Name $c.Name -From $c.From -To $c.To
             if ($cl -and $cl.Count -gt 0) {
-                foreach ($m in ($cl | Select-Object -First 6)) { Write-Host ("  $V      - {0}" -f $m) -ForegroundColor Gray }
+                foreach ($m in ($cl | Select-Object -First 6)) { Write-Host ("  $SK_V      - {0}" -f $m) -ForegroundColor Gray }
             } else {
-                Write-Host "  $V      (changelog недоступен)" -ForegroundColor DarkGray
+                Write-Host "  $SK_V      (changelog недоступен)" -ForegroundColor DarkGray
             }
             Write-Log ("changed: $($c.Name) $f8->$t8") 'INFO' -NoConsole
         }
     }
     if ($pinned.Count -gt 0) {
         $pn = ($pinned | ForEach-Object { ($_.Name -split '@')[0] }) -join ', '
-        Write-Host ("  $V  привязаны к версии (контент не менялся): {0}" -f $pn) -ForegroundColor DarkGray
+        Write-Host ("  $SK_V  привязаны к версии (контент не менялся): {0}" -f $pn) -ForegroundColor DarkGray
     }
-    Write-Host "  $BL$bar$BR" -ForegroundColor Cyan
+    Write-Host "  $SK_BL$bar$SK_BR" -ForegroundColor Cyan
 }
 
 Write-Log ("=== end: dryrun=$DryRun plugins_processed=$updated changed=$($realUpd.Count) pinned=$($pinned.Count) failed=$failCount mpFail=$mpFail dur=$durStr ===") 'INFO' -NoConsole
