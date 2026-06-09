@@ -159,6 +159,57 @@ function Invoke-ClaudeSpinner {
     return @{ Ok = ($code -eq 0); Code = $code; Out = ([string]$res.Out).Trim() }
 }
 
+# Run `gh <args>` with a hard timeout; returns @{Ok;Out}. No-op if gh is missing.
+function Invoke-GhTimed {
+    param([string[]]$CliArgs, [int]$TimeoutSec = 25)
+    if (-not $script:GhExe) { return @{ Ok = $false; Out = '' } }
+    $job = Start-Job -ScriptBlock {
+        param($exe, [string[]]$a)
+        $o = & $exe @a 2>&1 | Out-String
+        [pscustomobject]@{ Code = $LASTEXITCODE; Out = $o }
+    } -ArgumentList $script:GhExe, $CliArgs
+    if (Wait-Job $job -Timeout $TimeoutSec) {
+        $res = Receive-Job $job; Remove-Job $job -Force -ErrorAction SilentlyContinue
+        $code = if ($res -and $null -ne $res.Code) { [int]$res.Code } else { 1 }
+        return @{ Ok = ($code -eq 0); Out = ([string]$res.Out).Trim() }
+    }
+    Stop-Job $job -ErrorAction SilentlyContinue; Remove-Job $job -Force -ErrorAction SilentlyContinue
+    return @{ Ok = $false; Out = '' }
+}
+
+# For a real version bump (From→To, both marketplace commits) return up to 8 commit
+# subjects that touched THIS plugin's path in (From, To]. Plugins pin to a
+# marketplace-repo commit, so the changelog = path-filtered commits in that range.
+# $null if not determinable (gh missing / From unknown / no repo / no path).
+function Get-PluginChangelog {
+    param([string]$Name, [string]$From, [string]$To)
+    if (-not $script:GhExe -or -not $To -or $From -eq 'unknown' -or $From -eq $To) { return $null }
+    $at = $Name.LastIndexOf('@'); if ($at -lt 0) { return $null }
+    $plugin = $Name.Substring(0, $at); $mp = $Name.Substring($at + 1)
+    if (-not $script:MpInfo.ContainsKey($mp)) { return $null }
+    $repo = $script:MpInfo[$mp].Repo; $loc = $script:MpInfo[$mp].Loc
+    if (-not $repo) { return $null }
+    $path = $null
+    foreach ($cand in @("plugins/$plugin", "external_plugins/$plugin")) {
+        if ($loc -and (Test-Path -LiteralPath (Join-Path $loc ($cand -replace '/', '\')))) { $path = $cand; break }
+    }
+    if (-not $path) { $path = "plugins/$plugin" }
+    $g = Invoke-GhTimed -CliArgs @('api', "repos/$repo/commits?sha=$To&path=$path&per_page=20",
+        '--jq', '.[] | (.sha[0:7]) + "|" + (.commit.message | split("\n")[0])') -TimeoutSec 25
+    if (-not $g.Ok -or -not $g.Out) { return $null }
+    $fromShort = $From.Substring(0, [Math]::Min(7, $From.Length))
+    $msgs = New-Object System.Collections.Generic.List[string]
+    foreach ($ln in ($g.Out -split "`n")) {
+        if (-not $ln) { continue }
+        $parts = $ln -split '\|', 2
+        if (($parts[0] -like "$fromShort*") -or ($fromShort -like "$($parts[0])*")) { break }  # reached prior version
+        if ($parts.Count -gt 1 -and $parts[1]) { [void]$msgs.Add($parts[1]) }
+        if ($msgs.Count -ge 8) { break }
+    }
+    if ($msgs.Count -eq 0) { return @('(привязка версии — изменений в плагине нет)') }
+    return $msgs.ToArray()
+}
+
 function Update-TargetSet {
     param([array]$Targets)
     $fails = New-Object System.Collections.Generic.List[object]
@@ -176,6 +227,15 @@ function Update-TargetSet {
         if ($r.Ok) {
             Write-Host '   [OK]' -ForegroundColor Green
             Write-Log ("updated: $($t.Name) [$($t.Scope)]") 'OK' -NoConsole
+            # classify what actually happened from the CLI output (for the change summary)
+            $from = $null; $to = $null; $ver = $null; $kind = 'nochange'
+            if ($r.Out -match 'updated from (\S+) to (\S+)') {
+                $from = $Matches[1]; $to = ($Matches[2] -replace '[.,]$', '')
+                $kind = if ($from -eq 'unknown') { 'pin' } elseif ($from -ne $to) { 'update' } else { 'nochange' }
+            } elseif ($r.Out -match 'already at the latest version \(([^)]+)\)') {
+                $ver = $Matches[1]
+            }
+            [void]$script:Changes.Add([pscustomobject]@{ Name = $t.Name; Scope = $t.Scope; From = $from; To = $to; Ver = $ver; Kind = $kind })
         } else {
             Write-Host ("   [FAIL] (exit {0})" -f $r.Code) -ForegroundColor Red
             Write-Log ("FAILED: $($t.Name) [$($t.Scope)] (exit $($r.Code)) " + (($r.Out -split "`n") | Select-Object -First 1)) 'FAIL' -NoConsole
@@ -202,6 +262,7 @@ if (-not $script:ClaudeExe) {
     exit 2
 }
 Write-Status ("claude CLI: {0}" -f $script:ClaudeExe) 'OK'
+$script:GhExe = (Get-Command gh -ErrorAction SilentlyContinue).Source   # optional: enables per-plugin changelog
 
 $cfgDir = if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path $env:USERPROFILE '.claude' }
 $pluginsDir = Join-Path $cfgDir 'plugins'
@@ -209,10 +270,20 @@ $ipFile = Join-Path $pluginsDir 'installed_plugins.json'
 $mpFile = Join-Path $pluginsDir 'known_marketplaces.json'
 Write-Status ("profile: {0}" -f $cfgDir) 'INFO'
 
-# marketplaces (names) from the manifest
+# marketplaces (names + github repo + install location) from the manifest
 $markets = @()
+$script:MpInfo = @{}
 if (Test-Path -LiteralPath $mpFile) {
-    try { $markets = @((Get-Content -Raw -LiteralPath $mpFile | ConvertFrom-Json).PSObject.Properties.Name) } catch {}
+    try {
+        $mpJson = Get-Content -Raw -LiteralPath $mpFile | ConvertFrom-Json
+        foreach ($p in $mpJson.PSObject.Properties) {
+            $markets += $p.Name
+            $repo = $null; $loc = $null
+            try { $repo = $p.Value.source.repo } catch {}
+            try { $loc  = $p.Value.installLocation } catch {}
+            $script:MpInfo[$p.Name] = [pscustomobject]@{ Repo = $repo; Loc = $loc }
+        }
+    } catch {}
 }
 
 # plugin targets (name + scope) from the manifest
@@ -260,6 +331,7 @@ $mpOk = ($mpFail -eq 0)
 # -- STEP 2: update plugins ---------------------------------------------------
 Write-Section '2 / 2  --  Updating installed plugins'
 $script:FailedTargets = New-Object System.Collections.Generic.List[object]
+$script:Changes = New-Object System.Collections.Generic.List[object]
 if ($targets.Count -gt 0) { Update-TargetSet -Targets $targets }
 $failed = $script:FailedTargets
 
@@ -307,7 +379,7 @@ if ($DryRun) {
     Write-Host "  $V  Would refresh $($markets.Count) marketplaces and update $($targets.Count) plugins." -ForegroundColor White
 } else {
     Write-Host "  $V  Marketplaces refreshed: $($markets.Count - $mpFail) / $($markets.Count)" -ForegroundColor White
-    Write-Host "  $V  Plugins updated:        $updated / $($targets.Count)" -ForegroundColor White
+    Write-Host "  $V  Plugins processed (OK): $updated / $($targets.Count)" -ForegroundColor White
     if ($failCount -gt 0) {
         Write-Host "  $V  Failed plugins: $(($failed | ForEach-Object { $_.Name }) -join ', ')" -ForegroundColor DarkYellow
     }
@@ -318,7 +390,45 @@ else { Write-Host "  $V  Restart Claude Code (or /reload-plugins) to APPLY updat
 Write-Host "  $V  Log: $LogFile" -ForegroundColor DarkGray
 Write-Host "  $BL$bar$BR" -ForegroundColor $sumColor
 
-Write-Log ("=== end: dryrun=$DryRun plugins_updated=$updated failed=$failCount mpFail=$mpFail dur=$durStr ===") 'INFO' -NoConsole
+# -- CHANGES: what ACTUALLY changed (real runs only) -------------------------
+#  "Plugins processed" above counts every plugin we ran `update` on. This block
+#  separates the real version bumps from no-op re-pins / already-latest, and for
+#  a real bump pulls the per-plugin commit list from GitHub.
+$realUpd = @(); $pinned = @(); $nochg = @()
+if (-not $DryRun -and $script:Changes.Count -gt 0) {
+    $realUpd = @($script:Changes | Where-Object { $_.Kind -eq 'update' })
+    $pinned  = @($script:Changes | Where-Object { $_.Kind -eq 'pin' })
+    $nochg   = @($script:Changes | Where-Object { $_.Kind -eq 'nochange' })
+    Write-Host ''
+    Write-Host "  $TL$bar$TR" -ForegroundColor Cyan
+    Write-Host "  $V  Что изменилось" -ForegroundColor Cyan
+    Write-Host "  $TM$bar" -ForegroundColor Cyan
+    Write-Host ("  $V  Реально обновлено: {0}  |  привязано без изменений: {1}  |  уже последние: {2}" -f $realUpd.Count, $pinned.Count, $nochg.Count) -ForegroundColor White
+    if ($realUpd.Count -eq 0) {
+        Write-Host "  $V  Новых версий плагинов нет." -ForegroundColor DarkGray
+    } else {
+        if ($script:GhExe) { Write-Host "  $V  (changelog с GitHub...)" -ForegroundColor DarkGray }
+        foreach ($c in $realUpd) {
+            $f8 = if ($c.From) { $c.From.Substring(0, [Math]::Min(8, $c.From.Length)) } else { '?' }
+            $t8 = if ($c.To)   { $c.To.Substring(0, [Math]::Min(8, $c.To.Length)) } else { '?' }
+            Write-Host ("  $V  - {0}  {1} > {2}" -f $c.Name, $f8, $t8) -ForegroundColor White
+            $cl = Get-PluginChangelog -Name $c.Name -From $c.From -To $c.To
+            if ($cl -and $cl.Count -gt 0) {
+                foreach ($m in ($cl | Select-Object -First 6)) { Write-Host ("  $V      - {0}" -f $m) -ForegroundColor Gray }
+            } else {
+                Write-Host "  $V      (changelog недоступен)" -ForegroundColor DarkGray
+            }
+            Write-Log ("changed: $($c.Name) $f8->$t8") 'INFO' -NoConsole
+        }
+    }
+    if ($pinned.Count -gt 0) {
+        $pn = ($pinned | ForEach-Object { ($_.Name -split '@')[0] }) -join ', '
+        Write-Host ("  $V  привязаны к версии (контент не менялся): {0}" -f $pn) -ForegroundColor DarkGray
+    }
+    Write-Host "  $BL$bar$BR" -ForegroundColor Cyan
+}
+
+Write-Log ("=== end: dryrun=$DryRun plugins_processed=$updated changed=$($realUpd.Count) pinned=$($pinned.Count) failed=$failCount mpFail=$mpFail dur=$durStr ===") 'INFO' -NoConsole
 
 if (-not $DryRun) {
     if ($allOk) { Show-Notification -Title 'Claude plugins updated' -Body "$updated/$($targets.Count) plugins, $($markets.Count) marketplaces ($durStr). Restart Claude Code." }
@@ -327,7 +437,9 @@ if (-not $DryRun) {
 
 $status = [ordered]@{
     timestamp = (Get-Date -Format 'o'); mode = $modeLabel; dryRun = [bool]$DryRun
-    plugins_updated = $updated; plugins_total = $targets.Count
+    plugins_processed = $updated; plugins_total = $targets.Count
+    plugins_changed = $realUpd.Count; plugins_pinned = $pinned.Count
+    changed = @($realUpd | ForEach-Object { $_.Name })
     marketplaces_ok = ($markets.Count - $mpFail); marketplaces_total = $markets.Count
     failed = @($failed | ForEach-Object { $_.Name }); duration = $durStr; log = $LogFile
 }
