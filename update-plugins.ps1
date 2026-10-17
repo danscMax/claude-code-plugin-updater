@@ -351,6 +351,22 @@ if (Test-Path -LiteralPath $ipFile) {
             if (-not $targets) { Write-Status ("-Plugin matched nothing of {0} installed -- nothing to do." -f $all.Count) 'WARN'; exit 1 }
             Write-Status ("-Plugin filter: {0} of {1} plugins ({2}) -- siblings untouched" -f $targets.Count, $all.Count, (($targets.Name | Sort-Object -Unique) -join ', ')) 'OK'
         }
+        # Plugins the managed policy sets to false are refused by `plugin update` ("blocked by your
+        # organization's policy", exit 1) -- that is the intended state, not a failure. Without this
+        # the weekly task went red every run on leftover user/project installs (2026-10-17).
+        $managed = Join-Path $env:ProgramFiles 'ClaudeCode\managed-settings.json'
+        if (Test-Path -LiteralPath $managed) {
+            try {
+                $ep = (Get-Content -Raw -LiteralPath $managed | ConvertFrom-Json).enabledPlugins
+                $blocked = @($ep.PSObject.Properties | Where-Object { $_.Value -eq $false } | ForEach-Object { $_.Name })
+                $skip = @($targets | Where-Object { $blocked -contains $_.Name })
+                if ($skip) {
+                    $targets = @($targets | Where-Object { $blocked -notcontains $_.Name })
+                    Write-Status ("skipped (disabled by managed policy): {0}" -f (($skip.Name | Sort-Object -Unique) -join ', ')) 'INFO'
+                    Write-Log ("policy-skip: " + (($skip | ForEach-Object { "$($_.Name) [$($_.Scope)]" }) -join ', ')) 'INFO' -NoConsole
+                }
+            } catch { Write-Status ("could not read managed policy: {0}" -f $_.Exception.Message) 'WARN' }
+        }
         $byScope = ($targets | Group-Object Scope | ForEach-Object { "$($_.Count) $($_.Name)" }) -join ', '
         Write-Status ("marketplaces: {0}  |  plugins: {1}  ({2})" -f $markets.Count, $targets.Count, $byScope) 'OK'
     } catch {
