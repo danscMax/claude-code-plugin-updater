@@ -359,6 +359,7 @@ if (Test-Path -LiteralPath $ipFile) {
             try {
                 $ep = (Get-Content -Raw -LiteralPath $managed | ConvertFrom-Json).enabledPlugins
                 $blocked = @($ep.PSObject.Properties | Where-Object { $_.Value -eq $false } | ForEach-Object { $_.Name })
+                $script:PolicyBlocked = $blocked
                 $skip = @($targets | Where-Object { $blocked -contains $_.Name })
                 if ($skip) {
                     $targets = @($targets | Where-Object { $blocked -notcontains $_.Name })
@@ -469,6 +470,8 @@ if (-not $DryRun -and (Test-Path -LiteralPath $ipFile)) {
                 $pName = if ($p -is [hashtable]) { $p['name'] } else { $p.name }
                 $pVer  = if ($p -is [hashtable]) { $p['version'] } else { $p.version }
                 $key = "$pName@$mpName"
+                # policy-skipped above: never updated on purpose, so a version gap is expected
+                if (@($script:PolicyBlocked) -contains $key) { continue }
                 $val = if ($ipNow -is [hashtable]) { $ipNow['plugins'][$key] }
                        else { $prop = $ipNow.plugins.PSObject.Properties[$key]; if ($prop) { $prop.Value } }
                 $instVer = if ($val) { @($val)[0].version } else { $null }
