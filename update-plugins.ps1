@@ -554,6 +554,49 @@ if (-not $DryRun -and $script:Changes.Count -gt 0) {
 
 Write-Log ("=== end: dryrun=$DryRun plugins_processed=$updated changed=$($realUpd.Count) pinned=$($pinned.Count) failed=$failCount mpFail=$mpFail dur=$durStr ===") 'INFO' -NoConsole
 
+# Prune old cached versions of local marketplace plugins (keep latest 2 per plugin:
+# current + 1 rollback). Prevents gigabytes of version-history accumulation.
+function Prune-LocalPluginCache([int]$Keep = 2) {
+    $cfgDir = if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path $env:USERPROFILE '.claude' }
+    $cacheMp = Join-Path $cfgDir 'plugins\cache\max-marketplace'
+    if (-not (Test-Path -LiteralPath $cacheMp)) { return }
+    $prunedDirs = 0; $freedBytes = [long]0
+    foreach ($plugDir in (Get-ChildItem -LiteralPath $cacheMp -Directory -ErrorAction SilentlyContinue)) {
+        $vers = @(Get-ChildItem -LiteralPath $plugDir.FullName -Directory -ErrorAction SilentlyContinue |
+            Sort-Object {
+                $parts = $_.Name -split '\.'
+                ($parts | ForEach-Object { $n = 0; if ([int]::TryParse($_, [ref]$n)) { $n.ToString('D6') } else { $_ } }) -join '.'
+            } -Descending)
+        if ($vers.Count -le $Keep) { continue }
+        foreach ($old in ($vers | Select-Object -Skip $Keep)) {
+            $sz = [long]((Get-ChildItem -LiteralPath $old.FullName -Recurse -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum)
+            if ($DryRun) {
+                Write-Log ("cache prune [dry-run]: would remove $($plugDir.Name)/$($old.Name) ($([Math]::Round($sz/1MB,2)) MB)") 'INFO' -NoConsole
+            } else {
+                Remove-Item -LiteralPath $old.FullName -Recurse -Force -ErrorAction SilentlyContinue
+                $prunedDirs++; $freedBytes += $sz
+            }
+        }
+    }
+    # A Syncthing conflict copy that sat in the marketplace source on this machine is copied into
+    # every version installed meanwhile (Notebook: 15 *.sync-conflict-* across max 1.83-1.88,
+    # 2026-12-04). The cache is a derived copy: drop the copy when its original sits next to it.
+    # The source conflict itself stays visible to infra_health (it scans the Scripts folder).
+    foreach ($c in (Get-ChildItem -LiteralPath $cacheMp -Recurse -File -Force -Filter '*.sync-conflict-*' -ErrorAction SilentlyContinue)) {
+        $orig = Join-Path $c.DirectoryName ($c.Name -replace '\.sync-conflict-\d{8}-\d{6}-[A-Z0-9]{7}', '')
+        if (-not (Test-Path -LiteralPath $orig)) { continue }
+        if ($DryRun) { Write-Log ("cache conflict [dry-run]: would remove $($c.FullName)") 'INFO' -NoConsole; continue }
+        Remove-Item -LiteralPath $c.FullName -Force -ErrorAction SilentlyContinue
+        Write-Log ("cache conflict: removed $($c.FullName)") 'INFO' -NoConsole
+    }
+    if ($prunedDirs -gt 0) {
+        $mb = [Math]::Round($freedBytes / 1MB, 2)
+        Write-Status ("Pruned $prunedDirs old local plugin cache dir(s), freed $mb MB (kept newest $Keep/plugin)") 'OK'
+        Write-Log ("cache prune: removed=$prunedDirs freed_mb=$mb") 'INFO' -NoConsole
+    }
+}
+Prune-LocalPluginCache -Keep 2
+
 if (-not $DryRun) {
     if ($allOk) { Show-Notification -Title 'Claude plugins updated' -Body "$updated/$($targets.Count) plugins, $($markets.Count) marketplaces ($durStr). Restart Claude Code." }
     else        { Show-Notification -Title 'Claude plugins: issues' -Body "$failCount plugin(s) / $mpFail marketplace(s) failed. See log." -IsError }
